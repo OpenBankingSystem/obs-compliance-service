@@ -1,0 +1,87 @@
+spring:
+  application:
+    name: obs-compliance-service
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${COMPLIANCE_DB_URL}
+    username: ${COMPLIANCE_DB_USERNAME}
+    password: ${COMPLIANCE_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 3000
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    schemas: compliance
+    default-schema: compliance
+  kafka:
+    bootstrap-servers: ${COMPLIANCE_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    properties:
+      ssl.protocol: TLSv1.3
+      ssl.enabled.protocols: TLSv1.3
+      security.protocol: ${COMPLIANCE_KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+  grpc:
+    server:
+      port: ${COMPLIANCE_GRPC_PORT:9104}
+      max-inbound-message-size: 256KB
+      reflection:
+        enabled: false
+      ssl:
+        enabled: true
+        bundle: grpc-server
+        client-auth: REQUIRE
+  ssl:
+    bundle:
+      pem:
+        grpc-server:
+          options:
+            enabled-protocols: TLSv1.3
+          reload-on-update: true
+          keystore:
+            certificate: ${COMPLIANCE_TLS_CERTIFICATE}
+            private-key: ${COMPLIANCE_TLS_PRIVATE_KEY}
+          truststore:
+            certificate: ${COMPLIANCE_TLS_CA}
+server:
+  port: ${COMPLIANCE_HTTP_PORT:8104}
+  shutdown: graceful
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,db
+compliance:
+  grpc:
+    # Services that ask whether a payment may proceed.
+    screening-callers: ${COMPLIANCE_SCREENING_CALLERS:}
+    # Backoffice, after it authenticated and authorized the employee.
+    reviewers: ${COMPLIANCE_REVIEWERS:}
+  lists:
+    # Files are delivered here by the bank; see README for their names.
+    directory: ${COMPLIANCE_LISTS_DIRECTORY:}
+    check-interval: ${COMPLIANCE_LISTS_CHECK_INTERVAL:PT5M}
+    # Without fresh copies of all of them nothing is declared clear.
+    required: ${COMPLIANCE_LISTS_REQUIRED:UA_NSDC,UN}
+    max-age: ${COMPLIANCE_LISTS_MAX_AGE:P7D}
+  matching:
+    review-score: ${COMPLIANCE_REVIEW_SCORE:0.88}
+    prohibited-countries: ${COMPLIANCE_PROHIBITED_COUNTRIES:RU,BY}
+obs:
+  audit:
+    relay-enabled: ${COMPLIANCE_AUDIT_RELAY_ENABLED:true}
