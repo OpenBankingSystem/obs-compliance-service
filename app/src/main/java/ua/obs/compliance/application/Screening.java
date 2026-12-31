@@ -28,11 +28,10 @@ public class Screening {
 
     @Transactional
     public Answer screen(String workload, Subject subject) {
-        var now = clock.instant();
-        var loaded = lists.lists();
-        for (var required : settings.lists().required())
-            if (loaded.stream().noneMatch(list -> list.code() == required && list.fresh(now, settings.lists().maxAge()))) throw ComplianceProblem.rejected("LISTS_NOT_READY");
         cases.lockSubject(subject);
+        var loaded = lists.lockForScreening();
+        var now = clock.instant();
+        requireFresh(loaded, now);
         var fingerprint = cases.fingerprint(subject);
         var matches = matches(subject);
         var known = cases.find(subject, fingerprint).orElse(null);
@@ -49,8 +48,23 @@ public class Screening {
             }
         }
         var versions = new TreeMap<String, Long>();
-        for (var list : loaded) if (list.version() > 0) versions.put(list.code().name(), list.version());
-        return new Answer(status, cases.record(subject, fingerprint, versions, status, known == null ? null : known.id(), now));
+        var deliveries = new TreeMap<String, CaseStore.Delivery>();
+        for (var list : loaded) if (list.version() > 0) {
+            versions.put(list.code().name(), list.version());
+            if (list.sourceVersion() > 0 && list.obtainedAt() != null)
+                deliveries.put(list.code().name(), new CaseStore.Delivery(list.sourceVersion(), list.obtainedAt().getEpochSecond(),
+                        list.contentHash(), list.signingKey(), list.lastError()));
+        }
+        // A slow match or a lock wait can cross the validity boundary. Roll back the whole decision in that case.
+        var decidedAt = clock.instant();
+        requireFresh(loaded, decidedAt);
+        return new Answer(status, cases.record(subject, fingerprint, versions, deliveries, status, known == null ? null : known.id(), decidedAt));
+    }
+
+    private void requireFresh(List<ListInfo> loaded, java.time.Instant now) {
+        for (var required : settings.lists().required())
+            if (loaded.stream().noneMatch(list -> list.code() == required && settings.lists().fresh(list, now)))
+                throw ComplianceProblem.rejected("LISTS_NOT_READY");
     }
 
     private List<Match> matches(Subject subject) {

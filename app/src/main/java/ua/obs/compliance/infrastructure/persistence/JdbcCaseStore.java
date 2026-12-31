@@ -53,11 +53,13 @@ class JdbcCaseStore implements CaseStore {
                 json.writeValueAsString(changed.matches()), changed.state().name(), changed.revision(), changed.decidedBy(), changed.reason(),
                 changed.decidedAt() == null ? null : Timestamp.from(changed.decidedAt()), changed.id());
     }
-    @Override public UUID record(Subject subject, String fingerprint, Map<String, Long> listVersions, ScreeningStatus status, UUID caseId, Instant now) {
+    @Override public UUID record(Subject subject, String fingerprint, Map<String, Long> listVersions, Map<String, Delivery> deliveries,
+                                 ScreeningStatus status, UUID caseId, Instant now) {
         return sql.queryForObject("""
-                INSERT INTO compliance.screenings (client_id, subject_type, subject_id, fingerprint, parties, list_versions, status, case_id, screened_at)
-                VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?) RETURNING screening_id""", UUID.class, subject.clientId(), subject.type(), subject.id(), fingerprint,
-                json.writeValueAsString(subject.parties()), json.writeValueAsString(listVersions), status.name(), caseId, Timestamp.from(now));
+                INSERT INTO compliance.screenings (client_id, subject_type, subject_id, fingerprint, parties, list_versions, list_deliveries, status, case_id, screened_at)
+                VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?, ?, ?) RETURNING screening_id""", UUID.class, subject.clientId(), subject.type(), subject.id(), fingerprint,
+                json.writeValueAsString(subject.parties()), json.writeValueAsString(listVersions), json.writeValueAsString(deliveries),
+                status.name(), caseId, Timestamp.from(now));
     }
     @Override public String fingerprint(Subject subject) {
         try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(List.of(subject.clientId(), subject.parties())))); }

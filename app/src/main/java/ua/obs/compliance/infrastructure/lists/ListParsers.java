@@ -1,11 +1,10 @@
 package ua.obs.compliance.infrastructure.lists;
 
-import java.io.BufferedInputStream;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -20,16 +19,18 @@ import ua.obs.compliance.infrastructure.lists.XmlRecords.Node;
 
 /** Official publication formats. Any malformed file fails as a whole. */
 final class ListParsers {
-    private static final JsonMapper JSON = new JsonMapper();
+    private static final JsonMapper JSON = JsonMapper.builder()
+            .enable(tools.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .enable(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
     /** The EU also lists passports and identity cards; payments never carry them, but registration numbers they do. */
     private static final Set<String> EU_NUMBERS = Set.of("taxid", "regnumber", "fiscalcode", "swiftbic", "euvat", "tradelic", "other");
     private static final Set<String> OFAC_NUMBERS = Set.of("Tax ID No.", "Registration Number", "Business Registration Number", "Company Number", "SWIFT/BIC", "V.A.T. Number",
             "Registration ID", "Government Gazette Number", "Identification Number", "Unified Social Credit Code (USCC)", "Legal Entity Number", "Enterprise Number");
     private ListParsers() { }
 
-    static List<ListedSubject> un(Path file) throws IOException {
+    static List<ListedSubject> un(InputStream input) throws IOException {
         var result = new ArrayList<ListedSubject>();
-        try (var input = open(file)) {
+        try (input) {
             XmlRecords.read(input, Set.of("INDIVIDUAL", "ENTITY"), entry -> {
                 boolean person = entry.name().equals("INDIVIDUAL");
                 var names = names(Stream.concat(Stream.of(join(entry.value("FIRST_NAME"), entry.value("SECOND_NAME"), entry.value("THIRD_NAME"), entry.value("FOURTH_NAME")),
@@ -42,9 +43,9 @@ final class ListParsers {
         return result;
     }
 
-    static List<ListedSubject> eu(Path file) throws IOException {
+    static List<ListedSubject> eu(InputStream input) throws IOException {
         var result = new ArrayList<ListedSubject>();
-        try (var input = open(file)) {
+        try (input) {
             XmlRecords.read(input, Set.of("sanctionEntity"), entry -> {
                 var type = entry.first("subjectType");
                 var numbers = new LinkedHashSet<String>();
@@ -59,9 +60,9 @@ final class ListParsers {
         return result;
     }
 
-    static List<ListedSubject> ofac(Path file) throws IOException {
+    static List<ListedSubject> ofac(InputStream input) throws IOException {
         var result = new ArrayList<ListedSubject>();
-        try (var input = open(file)) {
+        try (input) {
             XmlRecords.read(input, Set.of("sdnEntry"), entry -> {
                 var kind = switch (entry.value("sdnType")) {
                     case "Individual" -> SubjectKind.PERSON;
@@ -81,9 +82,9 @@ final class ListParsers {
     }
 
     /** Answer of GET /v2/subjects of the State Sanctions Register, one file for individuals and one for legal entities. */
-    static List<ListedSubject> nsdc(Path file, SubjectKind kind) throws IOException {
+    static List<ListedSubject> nsdc(InputStream input, SubjectKind kind) throws IOException {
         var result = new ArrayList<ListedSubject>();
-        try (var input = open(file)) {
+        try (input) {
             var root = JSON.readTree(input);
             if (!root.isArray()) throw new IOException("Expected an array of subjects");
             for (var item : root) {
@@ -100,11 +101,12 @@ final class ListParsers {
     }
 
     /** The bank's own list: UTF-8, semicolons, a header line, several values in one cell separated by "|". */
-    static List<ListedSubject> bank(Path file) throws IOException {
-        var lines = Files.readAllLines(file, StandardCharsets.UTF_8);
-        if (lines.isEmpty() || !lines.getFirst().replace("\uFEFF", "").strip().equals("id;kind;names;identifiers;reason")) throw new IOException("Unexpected header");
+    static List<ListedSubject> bank(InputStream input) throws IOException {
+        var lines = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8.newDecoder()));
+        var header = lines.readLine();
+        if (header == null || !header.replace("\uFEFF", "").strip().equals("id;kind;names;identifiers;reason")) throw new IOException("Unexpected header");
         var result = new ArrayList<ListedSubject>();
-        for (var line : lines.subList(1, lines.size())) {
+        for (String line; (line = lines.readLine()) != null;) {
             if (line.isBlank()) continue;
             var cells = line.split(";", -1);
             if (cells.length != 5) throw new IOException("Expected 5 columns");
@@ -131,5 +133,4 @@ final class ListParsers {
     private static Stream<Node> children(Node entry, String list) { var node = entry.first(list); return node == null ? Stream.of() : node.children().stream(); }
     private static String join(String... parts) { return String.join(" ", Stream.of(parts).filter(part -> !part.isBlank()).toList()); }
     private static String first(String preferred, String other) { return preferred.isBlank() ? other : preferred; }
-    private static InputStream open(Path file) throws IOException { return new BufferedInputStream(Files.newInputStream(file), 1 << 16); }
 }

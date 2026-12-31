@@ -8,13 +8,21 @@ import io.grpc.Status;
 import io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.NettyChannelBuilder;
 import io.grpc.protobuf.StatusProto;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.Signature;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
@@ -41,9 +49,12 @@ class ComplianceIntegrationTest {
     private static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:18-alpine");
     private static final TlsTestMaterial tls;
     private static final Path directory;
+    private static final KeyPair signer;
+    private static final long ACQUIRED = Instant.now().minusSeconds(120).getEpochSecond();
     private static final String EMPLOYEE = UUID.randomUUID().toString(), CLIENT = UUID.randomUUID().toString();
     static {
         try {
+            signer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             tls = new TlsTestMaterial();
             directory = Files.createTempDirectory("obs-compliance-lists-");
             postgres.start();
@@ -57,6 +68,7 @@ class ComplianceIntegrationTest {
         registry.add("obs.audit.relay-enabled", () -> false);
         registry.add("compliance.lists.import-enabled", () -> false);
         registry.add("compliance.lists.directory", directory::toString);
+        registry.add("compliance.lists.public-key", () -> Base64.getEncoder().encodeToString(signer.getPublic().getEncoded()));
         registry.add("compliance.grpc.screening-callers", () -> "spiffe://obs.test/payment-service");
         registry.add("compliance.grpc.reviewers", () -> "spiffe://obs.test/backoffice-service");
         registry.add("spring.ssl.bundle.pem.grpc-server.keystore.certificate", () -> tls.authorized.certificate().toString());
@@ -82,6 +94,7 @@ class ComplianceIntegrationTest {
         write("ofac.xml", """
                 <?xml version="1.0"?><sdnList xmlns="https://example.test"><sdnEntry><uid>7</uid><lastName>TESTBANK OF NOWHERE</lastName><sdnType>Entity</sdnType><programList><program>TEST</program></programList>
                 <idList><id><uid>8</uid><idType>SWIFT/BIC</idType><idNumber>TBNWXX22</idNumber></id></idList><akaList><aka><category>weak</category><lastName>GLOBAL</lastName></aka></akaList></sdnEntry></sdnList>""");
+        for (var list : List.of("UA_NSDC", "UN", "EU", "OFAC")) sign(list, 1, ACQUIRED, 1);
         lists.run();
     }
     @AfterEach void closeChannels() { channels.forEach(ManagedChannel::shutdownNow); }
@@ -115,6 +128,7 @@ class ComplianceIntegrationTest {
         assertThat(screen("p2", party("Stepan Ivanenko"))).as("the decision covers one operation").isEqualTo(ScreeningStatus.SCREENING_STATUS_REVIEW);
 
         write("bank.csv", "id;kind;names;identifiers;reason\nB-1;PERSON;Stepan Ivanenko|Степан Іваненко;1234509876;Internal decision\n");
+        sign("BANK", 1, ACQUIRED, 1);
         lists.run();
         assertThat(screen("p1", party("Stepan Ivanenko"))).as("the officer has not seen the new entry").isEqualTo(ScreeningStatus.SCREENING_STATUS_REVIEW);
         assertThat(decide(id, 3, CaseState.CASE_STATE_CONFIRMED, "Confirmed by the bank's own list").getMatchesCount()).isEqualTo(2);
@@ -123,33 +137,162 @@ class ComplianceIntegrationTest {
         assertThat(sql.queryForObject("SELECT list_versions->>'BANK' FROM compliance.screenings ORDER BY screening_id DESC LIMIT 1", String.class)).isEqualTo("1");
     }
 
+    @Test void sameSourceIdWithNewIdentifierEvidenceMustBeReviewedAgain() throws Exception {
+        var beneficiary = party("North Wind Trading").toBuilder().addIdentifiers("HRB 22334455").build();
+        assertThat(screen("changed-id", beneficiary)).isEqualTo(ScreeningStatus.SCREENING_STATUS_REVIEW);
+        var found = cases(CaseState.CASE_STATE_OPEN).getFirst();
+        assertThat(found.getMatches(0).getMatchedBy()).isEqualTo("NAME");
+        decide(found.getId(), 1, CaseState.CASE_STATE_CLEARED, "Different registration number");
+        assertThat(screen("changed-id", beneficiary)).isEqualTo(ScreeningStatus.SCREENING_STATUS_CLEAR);
+        var eu = directory.resolve("eu.xml");
+        write("eu.xml", Files.readString(eu).replace("HRB-7788990", "HRB-22334455"));
+        sign("EU", 2, ACQUIRED + 10, 1);
+        lists.run();
+        assertThat(screen("changed-id", beneficiary)).isEqualTo(ScreeningStatus.SCREENING_STATUS_REVIEW);
+        assertThat(cases(CaseState.CASE_STATE_OPEN).getFirst().getMatches(0).getMatchedBy()).isEqualTo("IDENTIFIER");
+    }
+
+    @Test void unsignedLegacyTimestampsNeverBecomeTrustedThroughMigration() {
+        sql.execute("CREATE DATABASE legacy_lists");
+        var url = postgres.getJdbcUrl().replace("/" + postgres.getDatabaseName(), "/legacy_lists");
+        var flyway = org.flywaydb.core.Flyway.configure().dataSource(url, postgres.getUsername(), postgres.getPassword())
+                .schemas("compliance").defaultSchema("compliance");
+        flyway.target("1").load().migrate();
+        var old = new JdbcTemplate(new org.springframework.jdbc.datasource.DriverManagerDataSource(url, postgres.getUsername(), postgres.getPassword()));
+        old.update("INSERT INTO compliance.lists (list_code, version, subjects, obtained_at) VALUES ('UN', 3, 1, now())");
+        flyway.target("2").load().migrate();
+        assertThat(old.queryForObject("""
+                SELECT count(*) FROM compliance.lists WHERE list_code = 'UN' AND version = 3 AND source_version = 0
+                    AND signing_key IS NULL AND last_error = 'UNVERIFIED_LIST'
+                """, Integer.class)).isOne();
+    }
+
     @Test void answersNothingWithoutFreshRequiredLists() throws Exception {
-        Files.setLastModifiedTime(directory.resolve("un.xml"), FileTime.from(Instant.now().minus(Duration.ofDays(8))));
+        assertThat(screen("first", party("Anyone Else"))).isEqualTo(ScreeningStatus.SCREENING_STATUS_CLEAR);
+        var file = directory.resolve("un.xml");
+        Files.setLastModifiedTime(file, FileTime.from(Instant.now().minus(Duration.ofDays(8))));
         lists.run();
-        reason(() -> screen("stale", party("Anyone")), Status.Code.FAILED_PRECONDITION, "LISTS_NOT_READY");
-        assertThat(list("UN").getFresh()).isFalse();
-        Files.setLastModifiedTime(directory.resolve("un.xml"), FileTime.from(Instant.now()));
+        assertThat(list("UN").getFresh()).isTrue();
+        assertThat(list("UN").getObtainedAt().getSeconds()).isEqualTo(ACQUIRED);
+        sign("UN", 2, Instant.now().minus(Duration.ofDays(8)).getEpochSecond(), 1);
+        Files.setLastModifiedTime(file, FileTime.from(Instant.now()));
         lists.run();
-        assertThat(list("UN").getVersion()).as("the same content delivered again").isEqualTo(1);
+        refused("UN", "STALE_LIST");
+        assertThat(list("UN").getObtainedAt().getSeconds()).isEqualTo(ACQUIRED);
+        sign("UN", 2, ACQUIRED + 5, 1);
+        lists.run();
+        assertThat(list("UN").getVersion()).as("same content, new signed delivery").isEqualTo(1);
+        assertThat(list("UN").getObtainedAt().getSeconds()).isEqualTo(ACQUIRED + 5);
         assertThat(screen("fresh", party("Anyone Else"))).isEqualTo(ScreeningStatus.SCREENING_STATUS_CLEAR);
+        assertThat(sql.queryForList("""
+                SELECT list_deliveries -> 'UN' ->> 'sourceVersion' FROM compliance.screenings
+                WHERE list_versions ->> 'UN' = '1' ORDER BY screening_id
+                """, String.class)).containsExactly("1", "2");
         sql.update("UPDATE compliance.lists SET obtained_at = NULL WHERE list_code = 'UA_NSDC'");
         reason(() -> screen("missing", party("Anyone")), Status.Code.FAILED_PRECONDITION, "LISTS_NOT_READY");
+    }
+
+    @Test void restoringTheOldDeliveryAfterARejectedUpdateDoesNotReenablePayments() throws Exception {
+        var path = directory.resolve("un.xml");
+        var original = Files.readAllBytes(path);
+        Files.delete(path);
+        lists.run();
+        refused("UN", "INCOMPLETE_FILES");
+        Files.write(path, original);
+        lists.run();
+        refused("UN", "NEW_DELIVERY_REQUIRED");
+        sign("UN", 2, ACQUIRED + 20, 1);
+        lists.run();
+        assertThat(screen("checked-again", party("Anyone Else"))).isEqualTo(ScreeningStatus.SCREENING_STATUS_CLEAR);
+    }
+
+    @Test void preventsBackdatingFutureDatesAndReuseOfSourceVersions() throws Exception {
+        sign("UN", 2, ACQUIRED + 20, 1);
+        lists.run();
+        assertThat(list("UN").getFresh()).isTrue();
+        for (var invalid : List.of(new long[]{1, ACQUIRED + 30}, new long[]{3, ACQUIRED + 10})) {
+            sign("UN", invalid[0], invalid[1], 1);
+            lists.run();
+            refused("UN", "LIST_ROLLBACK");
+        }
+        sign("UN", 2, ACQUIRED + 25, 1);
+        lists.run();
+        refused("UN", "VERSION_CONFLICT");
+        sign("UN", 3, Instant.now().plusSeconds(3600).getEpochSecond(), 1);
+        lists.run();
+        refused("UN", "FUTURE_LIST");
+        var file = directory.resolve("un.xml");
+        Files.writeString(file, Files.readString(file).replace("TESTAN", "CHANGED"));
+        sign("UN", 2, ACQUIRED + 20, 1);
+        lists.run();
+        refused("UN", "VERSION_CONFLICT");
+        sign("UN", 3, ACQUIRED + 30, 1);
+        lists.run();
+        assertThat(list("UN").getFresh()).isTrue();
+        assertThat(list("UN").getVersion()).isEqualTo(2);
+        assertThat(list("UN").getObtainedAt().getSeconds()).isEqualTo(ACQUIRED + 30);
+    }
+
+    @Test void signaturesCountsAndEveryPartAreMandatory() throws Exception {
+        var signature = directory.resolve("ua_nsdc.manifest.sig");
+        var proof = Files.readAllBytes(signature);
+        proof[0] ^= 0x1;
+        Files.write(signature, proof);
+        lists.run();
+        refused("UA_NSDC", "INVALID_LIST_SIGNATURE");
+        sign("UA_NSDC", 2, ACQUIRED + 10, 2);
+        lists.run();
+        refused("UA_NSDC", "SUBJECT_COUNT_MISMATCH");
+        sign("UA_NSDC", 2, ACQUIRED + 10, 1);
+        Files.writeString(directory.resolve("ua_nsdc_legal.json"), "[]");
+        lists.run();
+        refused("UA_NSDC", "LIST_HASH_MISMATCH");
+        sign("UA_NSDC", 2, ACQUIRED + 10, 1);
+        lists.run();
+        refused("UA_NSDC", "EMPTY_LIST");
+        Files.delete(signature);
+        lists.run();
+        refused("UA_NSDC", "INCOMPLETE_FILES");
+        assertThat(list("UA_NSDC").getVersion()).isEqualTo(1);
+        assertThat(sql.queryForObject("SELECT count(*) FROM compliance.listed_subjects WHERE list_code = 'UA_NSDC'", Integer.class)).isEqualTo(2);
+        assertThat(sql.queryForObject("SELECT count(*) FROM compliance.screenings", Integer.class)).isZero();
+    }
+
+    @Test void cachedStatusCannotAuthorizeAgainstLegacyOrUntrustedData() {
+        sql.update("UPDATE compliance.lists SET signing_key = 'previous-key' WHERE list_code = 'UN'");
+        reason(() -> screen("rotated", party("Anyone")), Status.Code.FAILED_PRECONDITION, "LISTS_NOT_READY");
+        sql.update("UPDATE compliance.lists SET source_version = 0, signing_key = NULL WHERE list_code = 'UN'");
+        reason(() -> screen("legacy", party("Anyone")), Status.Code.FAILED_PRECONDITION, "LISTS_NOT_READY");
+        lists.run();
+        assertThat(screen("revalidated", party("Anyone"))).isEqualTo(ScreeningStatus.SCREENING_STATUS_CLEAR);
+        sql.update("UPDATE compliance.lists SET obtained_at = now() - interval '8 days' WHERE list_code = 'UN'");
+        reason(() -> screen("elapsed", party("Anyone")), Status.Code.FAILED_PRECONDITION, "LISTS_NOT_READY");
+    }
+
+    private void refused(String code, String error) {
+        assertThat(list(code).getFresh()).isFalse();
+        assertThat(list(code).getLastError()).isEqualTo(error);
+        reason(() -> screen("unverified", party("Anyone")), Status.Code.FAILED_PRECONDITION, "LISTS_NOT_READY");
     }
 
     @Test void damagedDeliveriesKeepThePreviousList() throws Exception {
         var full = Files.readString(directory.resolve("eu.xml"));
         write("eu.xml", full.substring(0, full.length() - 40));
+        sign("EU", 2, ACQUIRED, 1);
         lists.run();
         assertThat(list("EU").getLastError()).isEqualTo("DAMAGED_FILE");
         assertThat(screen("eu", party("North Wind Trading"))).isEqualTo(ScreeningStatus.SCREENING_STATUS_REVIEW);
         write("eu.xml", full);
+        sign("EU", 2, ACQUIRED, 1);
         lists.run();
         assertThat(list("EU").hasLastError()).isFalse();
 
         nsdc("active", IntStream.range(0, 10).mapToObj(i -> "Особа Номер" + i).toArray(String[]::new));
+        sign("UA_NSDC", 2, ACQUIRED, 10);
         lists.run();
         assertThat(list("UA_NSDC").getVersion()).isEqualTo(2);
         nsdc("active", "Єдина Особа");
+        sign("UA_NSDC", 3, ACQUIRED, 1);
         lists.run();
         assertThat(list("UA_NSDC").getLastError()).isEqualTo("SUSPICIOUS_SHRINK");
         assertThat(list("UA_NSDC").getSubjects()).isEqualTo(11);
@@ -160,10 +303,14 @@ class ComplianceIntegrationTest {
 
     @Test void excludedSubjectsAndExternalEntitiesAreIgnored() throws Exception {
         sql.execute("TRUNCATE compliance.lists CASCADE");
-        nsdc("excluded", "Іваненко Степан");
+        nsdc("active", "Іваненко Степан", "Fictional Person");
+        var json = directory.resolve("ua_nsdc_individual.json");
+        Files.writeString(json, Files.readString(json).replaceFirst("active", "excluded"));
+        sign("UA_NSDC", 2, ACQUIRED, 1);
         lists.run();
         assertThat(screen("excluded", party("Stepan Ivanenko"))).isEqualTo(ScreeningStatus.SCREENING_STATUS_CLEAR);
         write("un.xml", "<!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><CONSOLIDATED_LIST><INDIVIDUAL><DATAID>1</DATAID><FIRST_NAME>&e;</FIRST_NAME></INDIVIDUAL></CONSOLIDATED_LIST>");
+        sign("UN", 2, ACQUIRED, 1);
         lists.run();
         assertThat(list("UN").getLastError()).isEqualTo("DAMAGED_FILE");
     }
@@ -218,5 +365,25 @@ class ComplianceIntegrationTest {
         write("ua_nsdc_individual.json", "[" + String.join(",", items) + "]");
         write("ua_nsdc_legal.json", "[{\"sid\":\"L1\",\"status\":\"active\",\"name\":\"Вигадане Підприємство Омега\",\"identifiers\":[]}]");
     }
+    private static void sign(String code, long version, long acquired, int count) throws Exception {
+        var stem = code.toLowerCase(Locale.ROOT);
+        var filenames = switch (code) {
+            case "UA_NSDC" -> List.of("ua_nsdc_individual.json", "ua_nsdc_legal.json");
+            case "BANK" -> List.of("bank.csv");
+            default -> List.of(stem + ".xml");
+        };
+        var text = new StringBuilder("OBS-SANCTIONS-V1\n").append(code).append('\n').append(version).append('\n').append(acquired).append('\n');
+        for (var file : filenames) {
+            var hash = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(directory.resolve(file)));
+            text.append(file).append(' ').append(HexFormat.of().formatHex(hash)).append(' ').append(file.equals("ua_nsdc_legal.json") ? 1 : count).append('\n');
+        }
+        var bytes = text.toString().getBytes(StandardCharsets.US_ASCII);
+        var signature = Signature.getInstance("Ed25519");
+        signature.initSign(signer.getPrivate());
+        signature.update(bytes);
+        Files.write(directory.resolve(stem + ".manifest"), bytes);
+        Files.write(directory.resolve(stem + ".manifest.sig"), signature.sign());
+    }
+
     private static void write(String name, String content) throws Exception { Files.writeString(directory.resolve(name), content); }
 }

@@ -14,7 +14,8 @@ public record ReviewCase(UUID id, Subject subject, String fingerprint, List<Matc
     public static ReviewCase open(Subject subject, String fingerprint, List<Match> matches, Instant now) {
         return new ReviewCase(null, subject, fingerprint, matches, State.OPEN, 1, now, null, null, null);
     }
-    public boolean covers(List<Match> found) { return found.stream().allMatch(match -> matches.stream().anyMatch(match::samePair)); }
+    // The source may keep its ID while changing a name, identifier match, programme or birth date.
+    public boolean covers(List<Match> found) { return matches.containsAll(found); }
 
     /** A list changed after the decision: the officer has not seen the new pair, so the case opens again. */
     public ReviewCase reopen(List<Match> found) {

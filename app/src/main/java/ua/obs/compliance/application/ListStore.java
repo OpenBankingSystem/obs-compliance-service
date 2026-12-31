@@ -11,6 +11,8 @@ import ua.obs.compliance.domain.ListedSubject;
 public interface ListStore {
     record Candidate(ListCode list, ListedSubject subject, List<String> nameKeys) { }
     List<ListInfo> lists();
+    /** Keep the checked revisions and the matching subjects consistent through the screening transaction. */
+    List<ListInfo> lockForScreening();
     /** Locks the list for this transaction and returns its state. */
     ListInfo lock(ListCode code);
     void replace(ListInfo next, List<ListedSubject> subjects, Instant now);

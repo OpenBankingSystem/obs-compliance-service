@@ -8,6 +8,6 @@ public record Match(String partyRole, String partyName, ListCode list, String so
     public enum By { NAME, IDENTIFIER }
     public Match { birthDates = List.copyOf(birthDates); }
 
-    /** An officer's decision covers this pair, whatever its score later becomes. */
+    /** Groups multiple aliases and identifiers for the same party and source record. */
     public boolean samePair(Match other) { return partyRole.equals(other.partyRole) && list == other.list && sourceId.equals(other.sourceId); }
 }

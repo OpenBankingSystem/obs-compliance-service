@@ -46,8 +46,8 @@ public class CaseReview {
     public List<ListState> lists() {
         var loaded = lists.lists();
         return java.util.Arrays.stream(ListCode.values()).map(code -> {
-            var list = loaded.stream().filter(value -> value.code() == code).findFirst().orElse(new ListInfo(code, 0, 0, null, null, null));
-            return new ListState(list, settings.lists().required().contains(code), list.fresh(clock.instant(), settings.lists().maxAge()));
+            var list = loaded.stream().filter(value -> value.code() == code).findFirst().orElse(ListInfo.empty(code));
+            return new ListState(list, settings.lists().required().contains(code), settings.lists().fresh(list, clock.instant()));
         }).toList();
     }
     private static ComplianceProblem notFound() { return new ComplianceProblem(ComplianceProblem.Kind.NOT_FOUND, "CASE_NOT_FOUND"); }

@@ -20,6 +20,9 @@ public interface CaseStore {
     List<ReviewCase> list(ReviewCase.State state, UUID clientId, UUID before, int limit);
     ReviewCase insert(ReviewCase opened);
     void update(ReviewCase changed);
-    UUID record(Subject subject, String fingerprint, Map<String, Long> listVersions, ScreeningStatus status, UUID caseId, Instant now);
+    /** Delivery provenance is recorded even if a reissued list has identical subjects. */
+    record Delivery(long sourceVersion, long obtainedAtSeconds, String contentHash, String signingKey, String lastError) {}
+    UUID record(Subject subject, String fingerprint, Map<String, Long> listVersions, Map<String, Delivery> deliveries,
+                ScreeningStatus status, UUID caseId, Instant now);
     String fingerprint(Subject subject);
 }

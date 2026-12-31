@@ -30,13 +30,18 @@ class JdbcListStore implements ListStore {
     JdbcListStore(JdbcTemplate sql) { this.sql = sql; }
 
     @Override public List<ListInfo> lists() { return sql.query("SELECT * FROM compliance.lists", JdbcListStore::info); }
+    @Override public List<ListInfo> lockForScreening() {
+        return sql.query("SELECT * FROM compliance.lists ORDER BY list_code FOR SHARE", JdbcListStore::info);
+    }
     @Override public ListInfo lock(ListCode code) {
         sql.update("INSERT INTO compliance.lists (list_code, version, subjects) VALUES (?, 0, 0) ON CONFLICT DO NOTHING", code.name());
         return sql.queryForObject("SELECT * FROM compliance.lists WHERE list_code = ? FOR UPDATE", JdbcListStore::info, code.name());
     }
     @Override public void update(ListInfo next) {
-        sql.update("UPDATE compliance.lists SET version = ?, subjects = ?, content_hash = ?, obtained_at = ?, last_error = ? WHERE list_code = ?", next.version(), next.subjects(),
-                next.contentHash(), next.obtainedAt() == null ? null : Timestamp.from(next.obtainedAt()), next.lastError(), next.code().name());
+        sql.update("""
+                UPDATE compliance.lists SET version = ?, subjects = ?, content_hash = ?, obtained_at = ?, last_error = ?,
+                    source_version = ?, signing_key = ? WHERE list_code = ?""", next.version(), next.subjects(), next.contentHash(),
+                next.obtainedAt() == null ? null : Timestamp.from(next.obtainedAt()), next.lastError(), next.sourceVersion(), next.signingKey(), next.code().name());
     }
 
     @Override public void replace(ListInfo next, List<ListedSubject> subjects, Instant now) {
@@ -87,7 +92,7 @@ class JdbcListStore implements ListStore {
     private static ListInfo info(ResultSet row, int number) throws SQLException {
         var obtained = row.getTimestamp("obtained_at");
         return new ListInfo(ListCode.valueOf(row.getString("list_code")), row.getLong("version"), row.getInt("subjects"), row.getString("content_hash"),
-                obtained == null ? null : obtained.toInstant(), row.getString("last_error"));
+                obtained == null ? null : obtained.toInstant(), row.getString("last_error"), row.getLong("source_version"), row.getString("signing_key"));
     }
     private static Candidate candidate(ResultSet row, int number) throws SQLException {
         return new Candidate(ListCode.valueOf(row.getString("list_code")), new ListedSubject(row.getString("source_id"), SubjectKind.valueOf(row.getString("kind")),

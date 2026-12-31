@@ -9,8 +9,9 @@ import ua.obs.compliance.domain.ListedSubject;
 /** Newest delivered copy of a list. */
 public interface ListFiles {
     interface Delivery {
-        /** SHA-256 over the files. */
+        /** SHA-256 over ordered file names, digests and subject counts. */
         String hash();
+        long sourceVersion();
         Instant obtainedAt();
         /** Throws REJECTED for a damaged or incomplete file. */
         List<ListedSubject> read();

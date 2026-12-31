@@ -1,3 +1,9 @@
+# Workload certificate for Kafka. KafkaTransportPolicy in obs-tls refuses a plaintext broker outside dev, test and local.
+kafka:
+  identity:
+    certificate: ${COMPLIANCE_TLS_CERTIFICATE:}
+    private-key: ${COMPLIANCE_TLS_PRIVATE_KEY:}
+    ca: ${COMPLIANCE_TLS_CA:}
 spring:
   application:
     name: obs-compliance-service
@@ -27,7 +33,7 @@ spring:
     properties:
       ssl.protocol: TLSv1.3
       ssl.enabled.protocols: TLSv1.3
-      security.protocol: ${COMPLIANCE_KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+      security.protocol: ${COMPLIANCE_KAFKA_SECURITY_PROTOCOL:${kafka.transport.default-protocol}}
   grpc:
     server:
       port: ${COMPLIANCE_GRPC_PORT:9104}
@@ -75,6 +81,8 @@ compliance:
   lists:
     # Files are delivered here by the bank; see README for their names.
     directory: ${COMPLIANCE_LISTS_DIRECTORY:}
+    # Ed25519 SubjectPublicKeyInfo (DER, Base64), provisioned independently of the files.
+    public-key: ${COMPLIANCE_LISTS_PUBLIC_KEY:}
     check-interval: ${COMPLIANCE_LISTS_CHECK_INTERVAL:PT5M}
     # Without fresh copies of all of them nothing is declared clear.
     required: ${COMPLIANCE_LISTS_REQUIRED:UA_NSDC,UN}
